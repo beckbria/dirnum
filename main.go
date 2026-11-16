@@ -78,8 +78,9 @@ func main() {
 				fmt.Printf("%s => %s\n", r.oldName, r.newName)
 			}
 			if prompt("Rename files?") {
-				for _, r := range ren {
-					RenameFile(r.oldName, r.newName, *dir)
+				if err := RenameFiles(ren, *dir); err != nil {
+					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+					os.Exit(1)
 				}
 			}
 		} else {
@@ -95,8 +96,9 @@ func main() {
 				fmt.Printf("%s => %s\n", r.oldName, r.newName)
 			}
 			if prompt("Rename files?") {
-				for _, r := range ren {
-					RenameFile(r.oldName, r.newName, *dir)
+				if err := RenameFiles(ren, *dir); err != nil {
+					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+					os.Exit(1)
 				}
 			}
 		} else {

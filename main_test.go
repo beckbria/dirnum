@@ -466,3 +466,39 @@ func TestAppendPreservesSecondaryDescriptor(t *testing.T) {
 	}
 	assert.ElementsMatch(t, expected, ComputeAppend(files, 2, 1))
 }
+
+func TestComputeRenamesOrderAvoidsOverwrite(t *testing.T) {
+	files := []string{"1-0-Foo.jpg", "1-0.jpg", "1-1.jpg", "1-2.jpg"}
+	expected := []RenameEntry{
+		{oldName: "1-2.jpg", newName: "1-3.jpg"},
+		{oldName: "1-1.jpg", newName: "1-2.jpg"},
+		{oldName: "1-0.jpg", newName: "1-1.jpg"},
+	}
+	assert.Equal(t, expected, ComputeRenames(files, []int{}))
+}
+
+func TestOrderRenames(t *testing.T) {
+	// Forward chain: 1.jpg -> 0.jpg must run before 2.jpg -> 1.jpg
+	forward := []RenameEntry{
+		{oldName: "1.jpg", newName: "0.jpg"},
+		{oldName: "2.jpg", newName: "1.jpg"},
+	}
+	assert.Equal(t, forward, orderRenames(forward))
+
+	// Reverse chain: 1-1.jpg -> 1-2.jpg must run before 1-0.jpg -> 1-1.jpg
+	reverse := []RenameEntry{
+		{oldName: "1-0.jpg", newName: "1-1.jpg"},
+		{oldName: "1-1.jpg", newName: "1-2.jpg"},
+	}
+	assert.Equal(t, []RenameEntry{
+		{oldName: "1-1.jpg", newName: "1-2.jpg"},
+		{oldName: "1-0.jpg", newName: "1-1.jpg"},
+	}, orderRenames(reverse))
+
+	// Cycle: should not drop entries or hang
+	cycle := []RenameEntry{
+		{oldName: "a.jpg", newName: "b.jpg"},
+		{oldName: "b.jpg", newName: "a.jpg"},
+	}
+	assert.Equal(t, cycle, orderRenames(cycle))
+}

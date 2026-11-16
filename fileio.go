@@ -61,11 +61,33 @@ func (il ignoreList) shouldIgnore(name string) bool {
 	return false
 }
 
-func RenameFile(oldName, newName, dirName string) {
+func RenameFile(oldName, newName, dirName string) error {
 	oldPath := filepath.Join(dirName, oldName)
 	newPath := filepath.Join(dirName, newName)
+
+	oldInfo, err := os.Lstat(oldPath)
+	if err != nil {
+		return err
+	}
+	if newInfo, err := os.Lstat(newPath); err == nil {
+		if !os.SameFile(oldInfo, newInfo) {
+			return fmt.Errorf("cannot rename %s to %s: destination file already exists", oldPath, newPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
 	fmt.Printf("Renaming %s to %s\n", oldPath, newPath)
-	os.Rename(oldPath, newPath)
+	return os.Rename(oldPath, newPath)
+}
+
+func RenameFiles(renames []RenameEntry, dirName string) error {
+	for _, r := range renames {
+		if err := RenameFile(r.oldName, r.newName, dirName); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ReadFileNames(dir string) ([]string, error) {

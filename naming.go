@@ -1,6 +1,10 @@
 package main
 
-import "strconv"
+import (
+	"runtime"
+	"strconv"
+	"strings"
+)
 
 type RenameEntry struct {
 	oldName, newName string
@@ -94,7 +98,68 @@ func changedNames(files PFnpSlice) []RenameEntry {
 			renames = append(renames, RenameEntry{oldName: old, newName: new})
 		}
 	}
-	return renames
+	return orderRenames(renames)
+}
+
+func normalizeFileName(name string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+// orderRenames topologically orders renames so that if a rename's destination matches
+// another rename's source, the source is moved first. Unconstrained renames preserve
+// their relative order.
+func orderRenames(renames []RenameEntry) []RenameEntry {
+	n := len(renames)
+	if n <= 1 {
+		return renames
+	}
+
+	oldToIdx := make(map[string]int, n)
+	for i, r := range renames {
+		oldToIdx[normalizeFileName(r.oldName)] = i
+	}
+
+	// dependents[j] holds the indices i that must run after j (newName_i == oldName_j)
+	dependents := make([][]int, n)
+	inDegree := make([]int, n)
+	for i, r := range renames {
+		if j, ok := oldToIdx[normalizeFileName(r.newName)]; ok && j != i {
+			dependents[j] = append(dependents[j], i)
+			inDegree[i]++
+		}
+	}
+
+	ordered := make([]RenameEntry, 0, n)
+	visited := make([]bool, n)
+	for len(ordered) < n {
+		picked := -1
+		for i := 0; i < n; i++ {
+			if !visited[i] && inDegree[i] == 0 {
+				picked = i
+				break
+			}
+		}
+		if picked == -1 {
+			// Cycle detected: append remaining unvisited renames in original order
+			// so none are dropped; execution will detect and report any conflict.
+			for i := 0; i < n; i++ {
+				if !visited[i] {
+					ordered = append(ordered, renames[i])
+				}
+			}
+			break
+		}
+		visited[picked] = true
+		ordered = append(ordered, renames[picked])
+		for _, dep := range dependents[picked] {
+			inDegree[dep]--
+		}
+	}
+
+	return ordered
 }
 
 // Computes the renames needed to append one major group to another.
