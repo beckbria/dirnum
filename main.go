@@ -9,12 +9,32 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strings"
 )
+
+var stdinReader = bufio.NewReader(os.Stdin)
+
+type runConfig struct {
+	dir             string
+	quiet           bool
+	ignoreMajor     bool
+	ignoreMinorZero bool
+	renumber        bool
+	stats           bool
+	statsSort       string
+	statsNames      bool
+	exportTags      bool
+	exportPrefix    string
+	exportMinCount  int
+	appendFrom      int
+	appendOnto      int
+}
 
 func main() {
 	dir := flag.String("dir", "", "The directory to analyze (mandatory)")
@@ -58,97 +78,157 @@ func main() {
 		os.Exit(1)
 	}
 
-	fileNames, err := ReadFileNames(*dir)
-	if err != nil {
-		log.Fatal(err)
+	cfg := runConfig{
+		dir:             *dir,
+		quiet:           *quiet,
+		ignoreMajor:     *ignoreMajor,
+		ignoreMinorZero: *ignoreMinorZero,
+		renumber:        *renumber,
+		stats:           *stats,
+		statsSort:       *statsSort,
+		statsNames:      *statsNames,
+		exportTags:      *exportTags,
+		exportPrefix:    *exportPrefix,
+		exportMinCount:  *exportMinCount,
+		appendFrom:      *appendFrom,
+		appendOnto:      *appendOnto,
 	}
 
-	errors, unused := ValidateFileNames(fileNames, *ignoreMajor, *ignoreMinorZero)
+	if err := run(cfg, stdinReader, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(cfg runConfig, in *bufio.Reader, out io.Writer) error {
+	performAppend := cfg.appendFrom >= 0 && cfg.appendOnto >= 0
+
+	fileNames, err := ReadFileNames(cfg.dir)
+	if err != nil {
+		return err
+	}
+
+	validationErrors, unused := ValidateFileNames(fileNames, cfg.ignoreMajor, cfg.ignoreMinorZero)
 	// Display errors for any malformed filenames
-	if !*quiet {
-		fmt.Println(errors)
+	if !cfg.quiet {
+		fmt.Fprintln(out, validationErrors)
+		hasActions := cfg.renumber || performAppend || cfg.exportTags || cfg.stats
+		if len(validationErrors) > 0 && hasActions {
+			proceed, err := promptReader(in, out, "Errors were found. Proceed?", true)
+			if err != nil {
+				return err
+			}
+			if !proceed {
+				return nil
+			}
+		}
 	}
 
 	// Determine file name changes
-	if *renumber {
+	if cfg.renumber {
 		ren := ComputeRenames(fileNames, unused)
 		if len(ren) > 0 {
-			fmt.Println("\nProposed renames: ")
+			fmt.Fprintln(out, "\nProposed renames: ")
 			for _, r := range ren {
-				fmt.Printf("%s => %s\n", r.oldName, r.newName)
+				fmt.Fprintf(out, "%s => %s\n", r.oldName, r.newName)
 			}
-			if prompt("Rename files?") {
-				if err := RenameFiles(ren, *dir); err != nil {
-					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-					os.Exit(1)
+			confirmed, err := promptReader(in, out, "Rename files?", false)
+			if err != nil {
+				return err
+			}
+			if confirmed {
+				if err := RenameFiles(ren, cfg.dir); err != nil {
+					return err
 				}
 			}
 		} else {
-			fmt.Println("\nNo proposed renames.")
+			fmt.Fprintln(out, "\nNo proposed renames.")
 		}
 	}
 
 	if performAppend {
-		ren := ComputeAppend(fileNames, *appendFrom, *appendOnto)
+		ren := ComputeAppend(fileNames, cfg.appendFrom, cfg.appendOnto)
 		if len(ren) > 0 {
-			fmt.Printf("\nProposed append from %d onto %d:\n", *appendFrom, *appendOnto)
+			fmt.Fprintf(out, "\nProposed append from %d onto %d:\n", cfg.appendFrom, cfg.appendOnto)
 			for _, r := range ren {
-				fmt.Printf("%s => %s\n", r.oldName, r.newName)
+				fmt.Fprintf(out, "%s => %s\n", r.oldName, r.newName)
 			}
-			if prompt("Rename files?") {
-				if err := RenameFiles(ren, *dir); err != nil {
-					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-					os.Exit(1)
+			confirmed, err := promptReader(in, out, "Rename files?", false)
+			if err != nil {
+				return err
+			}
+			if confirmed {
+				if err := RenameFiles(ren, cfg.dir); err != nil {
+					return err
 				}
 			}
 		} else {
-			fmt.Println("\nNo proposed renames for append.")
+			fmt.Fprintln(out, "\nNo proposed renames for append.")
 		}
 	}
 
-	if *exportTags {
-		fmt.Println("")
-		if err := ExportTags(*dir, fileNames, *exportPrefix, *exportMinCount); err != nil {
-			log.Fatal(err)
+	if cfg.exportTags {
+		fmt.Fprintln(out, "")
+		if err := ExportTags(cfg.dir, fileNames, cfg.exportPrefix, cfg.exportMinCount); err != nil {
+			return err
 		}
 	}
 
-	if *stats {
-		fmt.Println("")
+	if cfg.stats {
+		fmt.Fprintln(out, "")
 		computedStats := ComputeStats(fileNames)
-		if *statsSort == "freq" {
+		if cfg.statsSort == "freq" {
 			SortStatsByFrequency(computedStats)
 		} else {
 			SortStatsAlphabetical(computedStats)
 		}
 
-		if *statsNames {
+		if cfg.statsNames {
 			PrintTagMajorVersions(computedStats)
 		} else {
 			PrintTagCounts(computedStats)
 		}
 	}
+
+	return nil
 }
 
 // Prompts the user for a yes or no answer
 func prompt(q string) bool {
-	in := bufio.NewReader(os.Stdin)
+	res, err := promptReader(stdinReader, os.Stdout, q, false)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return res
+}
+
+func promptReader(in *bufio.Reader, out io.Writer, q string, defaultNo bool) (bool, error) {
+	suffix := "(y/n)"
+	if defaultNo {
+		suffix = "(y/N)"
+	}
 	for {
-		fmt.Printf("%s (y/n): ", q)
+		fmt.Fprintf(out, "%s %s: ", q, suffix)
 		a, err := in.ReadString('\n')
-		if err != nil {
-			log.Fatal(err)
+		if err != nil && (!errors.Is(err, io.EOF) || len(a) == 0) {
+			if errors.Is(err, io.EOF) && defaultNo {
+				return false, nil
+			}
+			return false, err
 		}
 		// Replace line endings
 		a = strings.TrimSpace(a)
-		if len(a) != 1 {
+		if len(a) == 0 {
+			if defaultNo {
+				return false, nil
+			}
 			continue
 		}
-		switch strings.ToLower(a)[0] {
-		case 'y':
-			return true
-		case 'n':
-			return false
+		switch strings.ToLower(a) {
+		case "y", "yes":
+			return true, nil
+		case "n", "no":
+			return false, nil
 		}
 	}
 }

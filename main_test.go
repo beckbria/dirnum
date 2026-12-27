@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidFiles(t *testing.T) {
@@ -501,4 +507,275 @@ func TestOrderRenames(t *testing.T) {
 		{oldName: "b.jpg", newName: "a.jpg"},
 	}
 	assert.Equal(t, cycle, orderRenames(cycle))
+}
+
+func TestPromptReader(t *testing.T) {
+	tests := []struct {
+		name           string
+		input          string
+		defaultNo      bool
+		expectedResult bool
+		expectedPrompt string
+	}{
+		{
+			name:           "defaultNo empty line defaults to false",
+			input:          "\n",
+			defaultNo:      true,
+			expectedResult: false,
+			expectedPrompt: "Proceed? (y/N): ",
+		},
+		{
+			name:           "defaultNo whitespace defaults to false",
+			input:          "   \n",
+			defaultNo:      true,
+			expectedResult: false,
+			expectedPrompt: "Proceed? (y/N): ",
+		},
+		{
+			name:           "defaultNo explicit n",
+			input:          "n\n",
+			defaultNo:      true,
+			expectedResult: false,
+			expectedPrompt: "Proceed? (y/N): ",
+		},
+		{
+			name:           "defaultNo explicit Y",
+			input:          "Y\n",
+			defaultNo:      true,
+			expectedResult: true,
+			expectedPrompt: "Proceed? (y/N): ",
+		},
+		{
+			name:           "defaultNo explicit yes",
+			input:          "yes\n",
+			defaultNo:      true,
+			expectedResult: true,
+			expectedPrompt: "Proceed? (y/N): ",
+		},
+		{
+			name:           "defaultNo invalid then empty defaults to false",
+			input:          "maybe\n\n",
+			defaultNo:      true,
+			expectedResult: false,
+			expectedPrompt: "Proceed? (y/N): Proceed? (y/N): ",
+		},
+		{
+			name:           "defaultNo invalid then y",
+			input:          "maybe\ny\n",
+			defaultNo:      true,
+			expectedResult: true,
+			expectedPrompt: "Proceed? (y/N): Proceed? (y/N): ",
+		},
+		{
+			name:           "defaultNo immediate EOF defaults to false",
+			input:          "",
+			defaultNo:      true,
+			expectedResult: false,
+			expectedPrompt: "Proceed? (y/N): ",
+		},
+		{
+			name:           "no default reprompts on empty line",
+			input:          "\ny\n",
+			defaultNo:      false,
+			expectedResult: true,
+			expectedPrompt: "Proceed? (y/n): Proceed? (y/n): ",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			res, err := promptReader(bufio.NewReader(strings.NewReader(tc.input)), &out, "Proceed?", tc.defaultNo)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedResult, res)
+			assert.Equal(t, tc.expectedPrompt, out.String())
+		})
+	}
+}
+
+func createTempDirWithFiles(t *testing.T, names []string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("data"), 0644))
+	}
+	return dir
+}
+
+func TestRunWithErrorsDefaultNo(t *testing.T) {
+	dir := createTempDirWithFiles(t, []string{"bad.jpg", "0.jpg", "2.jpg"})
+	cfg := runConfig{
+		dir:             dir,
+		ignoreMajor:     true,
+		ignoreMinorZero: true,
+		renumber:        true,
+		appendFrom:      -1,
+		appendOnto:      -1,
+	}
+
+	var out bytes.Buffer
+	err := run(cfg, bufio.NewReader(strings.NewReader("\n")), &out)
+	require.NoError(t, err)
+
+	output := out.String()
+	assert.Contains(t, output, `"bad.jpg": bad filename: bad.jpg`)
+	assert.Contains(t, output, "Errors were found. Proceed? (y/N): ")
+	assert.NotContains(t, output, "Proposed renames")
+	assert.NotContains(t, output, "2.jpg => 1.jpg")
+	assert.NotContains(t, output, "Rename files?")
+
+	_, statErr := os.Stat(filepath.Join(dir, "2.jpg"))
+	assert.NoError(t, statErr)
+}
+
+func TestRunWithErrorsExplicitNo(t *testing.T) {
+	dir := createTempDirWithFiles(t, []string{"bad.jpg", "0.jpg", "2.jpg"})
+	cfg := runConfig{
+		dir:             dir,
+		ignoreMajor:     true,
+		ignoreMinorZero: true,
+		renumber:        true,
+		appendFrom:      -1,
+		appendOnto:      -1,
+	}
+
+	var out bytes.Buffer
+	err := run(cfg, bufio.NewReader(strings.NewReader("n\n")), &out)
+	require.NoError(t, err)
+
+	output := out.String()
+	assert.Contains(t, output, `"bad.jpg": bad filename: bad.jpg`)
+	assert.Contains(t, output, "Errors were found. Proceed? (y/N): ")
+	assert.NotContains(t, output, "Proposed renames")
+	assert.NotContains(t, output, "2.jpg => 1.jpg")
+}
+
+func TestRunWithErrorsProceedThenDeclineRename(t *testing.T) {
+	dir := createTempDirWithFiles(t, []string{"bad.jpg", "0.jpg", "2.jpg"})
+	cfg := runConfig{
+		dir:             dir,
+		ignoreMajor:     true,
+		ignoreMinorZero: true,
+		renumber:        true,
+		appendFrom:      -1,
+		appendOnto:      -1,
+	}
+
+	var out bytes.Buffer
+	err := run(cfg, bufio.NewReader(strings.NewReader("y\nn\n")), &out)
+	require.NoError(t, err)
+
+	output := out.String()
+	errIdx := strings.Index(output, `"bad.jpg": bad filename: bad.jpg`)
+	proceedIdx := strings.Index(output, "Errors were found. Proceed? (y/N): ")
+	proposedIdx := strings.Index(output, "Proposed renames:")
+	renameEntryIdx := strings.Index(output, "2.jpg => 1.jpg")
+	renamePromptIdx := strings.Index(output, "Rename files? (y/n): ")
+
+	assert.GreaterOrEqual(t, errIdx, 0)
+	assert.Greater(t, proceedIdx, errIdx)
+	assert.Greater(t, proposedIdx, proceedIdx)
+	assert.Greater(t, renameEntryIdx, proposedIdx)
+	assert.Greater(t, renamePromptIdx, renameEntryIdx)
+
+	_, statErr := os.Stat(filepath.Join(dir, "2.jpg"))
+	assert.NoError(t, statErr)
+}
+
+func TestRunWithErrorsProceedAndRename(t *testing.T) {
+	dir := createTempDirWithFiles(t, []string{"bad.jpg", "0.jpg", "2.jpg"})
+	cfg := runConfig{
+		dir:             dir,
+		ignoreMajor:     true,
+		ignoreMinorZero: true,
+		renumber:        true,
+		appendFrom:      -1,
+		appendOnto:      -1,
+	}
+
+	var out bytes.Buffer
+	err := run(cfg, bufio.NewReader(strings.NewReader("y\ny\n")), &out)
+	require.NoError(t, err)
+
+	output := out.String()
+	assert.Contains(t, output, "Errors were found. Proceed? (y/N): ")
+	assert.Contains(t, output, "2.jpg => 1.jpg")
+	assert.Contains(t, output, "Rename files? (y/n): ")
+
+	_, errOld := os.Stat(filepath.Join(dir, "2.jpg"))
+	assert.True(t, os.IsNotExist(errOld))
+	_, errNew := os.Stat(filepath.Join(dir, "1.jpg"))
+	assert.NoError(t, errNew)
+}
+
+func TestRunWithoutErrorsSkipsProceedPrompt(t *testing.T) {
+	dir := createTempDirWithFiles(t, []string{"0.jpg", "2.jpg"})
+	cfg := runConfig{
+		dir:             dir,
+		ignoreMajor:     true,
+		ignoreMinorZero: true,
+		renumber:        true,
+		appendFrom:      -1,
+		appendOnto:      -1,
+	}
+
+	var out bytes.Buffer
+	err := run(cfg, bufio.NewReader(strings.NewReader("n\n")), &out)
+	require.NoError(t, err)
+
+	output := out.String()
+	assert.Contains(t, output, "No errors found")
+	assert.NotContains(t, output, "Errors were found. Proceed?")
+	assert.Contains(t, output, "Proposed renames:")
+	assert.Contains(t, output, "2.jpg => 1.jpg")
+	assert.Contains(t, output, "Rename files? (y/n): ")
+}
+
+func TestRunWithErrorsNoActionsDoesNotPrompt(t *testing.T) {
+	dir := createTempDirWithFiles(t, []string{"bad.jpg", "0.jpg", "2.jpg"})
+	cfg := runConfig{
+		dir:             dir,
+		ignoreMajor:     true,
+		ignoreMinorZero: true,
+		renumber:        false,
+		appendFrom:      -1,
+		appendOnto:      -1,
+	}
+
+	var out bytes.Buffer
+	err := run(cfg, bufio.NewReader(strings.NewReader("")), &out)
+	require.NoError(t, err)
+
+	output := out.String()
+	assert.Contains(t, output, `"bad.jpg": bad filename: bad.jpg`)
+	assert.NotContains(t, output, "Errors were found. Proceed?")
+	assert.NotContains(t, output, "Proposed renames")
+}
+
+func TestRunWithErrorsAppend(t *testing.T) {
+	dir := createTempDirWithFiles(t, []string{"bad.jpg", "1.jpg", "2.jpg"})
+	cfg := runConfig{
+		dir:             dir,
+		ignoreMajor:     true,
+		ignoreMinorZero: true,
+		renumber:        false,
+		appendFrom:      2,
+		appendOnto:      1,
+	}
+
+	// Default no stops before showing proposed append renames
+	var outDecline bytes.Buffer
+	err := run(cfg, bufio.NewReader(strings.NewReader("\n")), &outDecline)
+	require.NoError(t, err)
+	assert.Contains(t, outDecline.String(), `"bad.jpg": bad filename: bad.jpg`)
+	assert.Contains(t, outDecline.String(), "Errors were found. Proceed? (y/N): ")
+	assert.NotContains(t, outDecline.String(), "Proposed append")
+
+	// Proceeding shows proposed append renames
+	var outProceed bytes.Buffer
+	err = run(cfg, bufio.NewReader(strings.NewReader("y\nn\n")), &outProceed)
+	require.NoError(t, err)
+	assert.Contains(t, outProceed.String(), "Errors were found. Proceed? (y/N): ")
+	assert.Contains(t, outProceed.String(), "Proposed append from 2 onto 1:")
+	assert.Contains(t, outProceed.String(), "2.jpg => 1-1.jpg")
 }
